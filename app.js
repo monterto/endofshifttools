@@ -46,24 +46,59 @@ function pick(list) { return list[Math.floor(Math.random() * list.length)]; }
 
 function $(id) { return document.getElementById(id); }
 
-// Read JSON from localStorage without ever throwing: a corrupted entry used
-// to stop the whole hub from wiring up its buttons.
+// Remember exactly what this tab loaded. Never replace newer data from
+// another tab with a stale draft, settings or pool.
+const savedCopies = new Map();
+const saveWarnings = new Set();
+
+function warnOnce(key, message) {
+  if (saveWarnings.has(key)) return;
+  saveWarnings.add(key);
+  alert(message);
+}
+
 function readJSON(key) {
   try {
     const raw = localStorage.getItem(key);
+    savedCopies.set(key, raw);
+    saveWarnings.delete(key);
     return raw ? JSON.parse(raw) : null;
   } catch (e) {
-    console.warn('Ignoring unreadable saved data for', key, e);
+    if (e instanceof SyntaxError) {
+      console.warn('Ignoring unreadable saved data for', key, e);
+    } else {
+      savedCopies.delete(key);
+      warnOnce(key, 'Cannot read saved data. Changes may not be saved on this device.');
+    }
     return null;
   }
 }
 
-function writeJSON(key, value) {
-  try { localStorage.setItem(key, JSON.stringify(value)); } catch (e) { /* storage full/blocked */ }
+function saveJSON(key, value) {
+  try {
+    if (savedCopies.get(key) !== localStorage.getItem(key)) {
+      warnOnce(key, 'Data changed in another tab. This change was not saved. Reopen the tool to see the latest numbers.');
+      return false;
+    }
+    const raw = value === null ? null : JSON.stringify(value);
+    if (raw === null) localStorage.removeItem(key);
+    else localStorage.setItem(key, raw);
+    savedCopies.set(key, raw);
+    saveWarnings.delete(key);
+    return true;
+  } catch (e) {
+    warnOnce(key, 'Could not save changes on this device. Copy your numbers before leaving this screen.');
+    return false;
+  }
 }
 
-function removeKey(key) {
-  try { localStorage.removeItem(key); } catch (e) { /* ignore */ }
+// Both Add and Edit require a complete decimal number. Do not interpret
+// a prefix such as "1" in "1,200.30" as the entire amount.
+function readAmount(text) {
+  const raw = text.trim();
+  if (!/^(?:\d+(?:\.\d{0,2})?|\.\d{1,2})$/.test(raw)) return null;
+  const value = Number(raw);
+  return Number.isSafeInteger(Math.round(value * 100)) ? value : null;
 }
 
 const round2 = n => Math.round(n * 100) / 100;
@@ -109,15 +144,16 @@ function sumEntries(entries) {
 }
 
 // Used by the (hidden) Send to End of Day feature.
-function appendToEndOfDay(kind, value) {
+function appendToEndOfDay(hours, tips) {
   const data = readJSON(KEYS.endOfDay) || {};
   if (!data.sessionStartTime) data.sessionStartTime = Date.now();
   if (!Array.isArray(data.hoursEntries)) data.hoursEntries = [];
   if (!Array.isArray(data.tipsEntries)) data.tipsEntries = [];
-  (kind === 'hours' ? data.hoursEntries : data.tipsEntries).push({ value: value, auto: true });
+  if (hours > 0) data.hoursEntries.push({ value: hours, auto: true });
+  if (tips > 0) data.tipsEntries.push({ value: round2(tips), auto: true });
   data.totalHours = sumEntries(data.hoursEntries);
   data.totalTips = sumEntries(data.tipsEntries);
-  writeJSON(KEYS.endOfDay, data);
+  return saveJSON(KEYS.endOfDay, data);
 }
 
 // Split a pool across people by hours, in whole cents, so the shares always
@@ -126,18 +162,20 @@ function appendToEndOfDay(kind, value) {
 // (ties: more hours first, then earlier row). Returns null per row when
 // there's nothing to split.
 function splitPoolByHours(pool, hoursList) {
-  const totalHours = hoursList.reduce(function(a, h) { return a + h; }, 0);
-  if (totalHours <= 0 || !(pool > 0)) return hoursList.map(function() { return null; });
+  // Integer hundredths of an hour keep mathematically equal remainders tied.
+  const units = hoursList.map(function(h) { return Math.round(h * 100); });
+  const total = units.reduce(function(a, h) { return a + h; }, 0);
+  if (total <= 0 || !(pool > 0)) return hoursList.map(function() { return null; });
   const poolCents = Math.round(pool * 100);
-  const exact = hoursList.map(function(h) { return poolCents * h / totalHours; });
-  const cents = exact.map(function(x) { return Math.floor(x + 1e-9); });
-  let leftover = poolCents - cents.reduce(function(a, c) { return a + c; }, 0);
-  const order = exact
-    .map(function(x, i) { return { i: i, frac: x - cents[i], h: hoursList[i] }; })
-    .sort(function(a, b) { return (b.frac - a.frac) || (b.h - a.h) || (a.i - b.i); });
-  for (let k = 0; leftover > 0 && order.length; k = (k + 1) % order.length, leftover--) {
-    cents[order[k].i]++;
-  }
+  const cents = [];
+  const order = units.map(function(h, i) {
+    const numerator = poolCents * h;
+    cents.push(Math.floor(numerator / total));
+    return { i, h, remainder: numerator % total };
+  });
+  order.sort(function(a, b) { return b.remainder - a.remainder || b.h - a.h || a.i - b.i; });
+  const leftover = poolCents - cents.reduce(function(a, c) { return a + c; }, 0);
+  for (let k = 0; k < leftover; k++) cents[order[k].i]++;
   return cents.map(function(c) { return c / 100; });
 }
 
@@ -200,7 +238,10 @@ function oldestEndOfDayStart() {
 
 function checkForOldData() {
   const start = oldestEndOfDayStart();
-  if (start && Date.now() - start > OLD_DATA_MS) showOldDataAlert(start);
+  const old = start && Date.now() - start > OLD_DATA_MS;
+  if (old) showOldDataAlert(start);
+  else $('clearDataAlert').classList.remove('show');
+  return old;
 }
 
 function showOldDataAlert(savedAt) {
@@ -227,8 +268,13 @@ document.addEventListener('DOMContentLoaded', function() {
 
   $('keepDataBtn').addEventListener('click', function() { $('clearDataAlert').classList.remove('show'); });
   $('clearDataBtn').addEventListener('click', function() {
-    Object.keys(POOLS).forEach(function(id) { removeKey(POOLS[id].key); });
-    $('clearDataAlert').classList.remove('show');
+    // If either pool has changed since the warning appeared, refresh the
+    // warning first so an obsolete Clear cannot erase a new shift.
+    const keys = Object.values(POOLS).map(p => p.key);
+    const before = keys.map(key => savedCopies.get(key));
+    if (!checkForOldData() || keys.some((key, i) => savedCopies.get(key) !== before[i])) return;
+    keys.every(key => saveJSON(key, null));
+    checkForOldData();
   });
 
   // Reopen the tool that was open last ("hourscalc" was merged into Tip Breakdown).
@@ -271,7 +317,8 @@ function showHub() {
   $('appView').removeAttribute('data-pool');
   $('hubView').style.display = 'flex';
   $('appContainer').innerHTML = '';
-  removeKey(KEYS.lastApp);
+  try { localStorage.removeItem(KEYS.lastApp); } catch (e) { /* navigation only */ }
+  checkForOldData();
 }
 
 // The ← button shows the hub right away, then steps browser history back so
@@ -332,17 +379,17 @@ function getTipCalcHTML() {
 
     '<section class="card">' +
     '  <div class="card-label-row">' +
-    '    <span class="card-label">For your sheet</span>' +
+    '    <span class="card-label">Tip sheet</span>' +
     '    <button class="btn btn-ghost btn-sm" id="openPercentModalBtn" type="button">Edit %</button>' +
     '  </div>' +
     '  <div class="rows">' +
-    '    <div class="row"><span class="row-label">Start – End</span><span class="row-value" id="outTimes"></span></div>' +
-    '    <div class="row"><span class="row-label">Hours<small id="outHoursDetail"></small></span><span class="row-value" id="outHours"></span></div>' +
-    '    <div class="row"><span class="row-label">Net sales</span><span class="row-value" id="outSales"></span></div>' +
-    '    <div class="row"><span class="row-label">BoH tips <small id="bohPercentDisplay">5%</small></span><span class="row-value" id="boh"></span></div>' +
-    '    <div class="row"><span class="row-label">FoH tips <small id="fohPercentDisplay">3%</small></span><span class="row-value" id="foh"></span></div>' +
-    '    <div class="row"><span class="row-label">Large party tip-out</span><span class="row-value" id="outParty"></span></div>' +
-    '    <div class="row"><span class="row-label">Cash tips</span><span class="row-value" id="outCash"></span></div>' +
+    '    <div class="row row-time"><span class="row-label">Start – End</span><span class="row-value" id="outTimes"></span></div>' +
+    '    <div class="row row-time"><span class="row-label">Hours<small id="outHoursDetail"></small></span><span class="row-value" id="outHours"></span></div>' +
+    '    <div class="row row-sales"><span class="row-label">Net sales</span><span class="row-value" id="outSales"></span></div>' +
+    '    <div class="row row-tipout"><span class="row-label">BoH tips <small id="bohPercentDisplay">5%</small></span><span class="row-value" id="boh"></span></div>' +
+    '    <div class="row row-tipout"><span class="row-label">FoH tips <small id="fohPercentDisplay">3%</small></span><span class="row-value" id="foh"></span></div>' +
+    '    <div class="row row-optional" id="partyRow"><span class="row-label">Large party tip-out <small id="partyPercentDisplay"></small></span><span class="row-value" id="outParty"></span></div>' +
+    '    <div class="row row-optional" id="cashRow"><span class="row-label">Cash tips</span><span class="row-value" id="outCash"></span></div>' +
     '    <div class="row row-total" id="tipsOutput"><span class="row-label">Tip contribution</span><span class="row-value" id="tips"></span></div>' +
     '  </div>' +
     '</section>' +
@@ -374,8 +421,15 @@ function getTipCalcHTML() {
     '    </div>' +
     '    <label class="field"><span class="field-label">Back of House %</span><input class="input" type="number" id="bohPercentEdit" step="0.01" min="0" inputmode="decimal" placeholder="5"></label>' +
     '    <label class="field"><span class="field-label">Front of House support %</span><input class="input" type="number" id="fohPercentEdit" step="0.01" min="0" inputmode="decimal" placeholder="3"></label>' +
+    '    <div class="card-label-row" style="margin-top:1rem">' +
+    '      <strong id="partyRateLabel"></strong>' +
+    '      <button class="btn btn-ghost btn-sm" id="changePartyRate" type="button" aria-expanded="false" aria-controls="partyRateField">Change rate</button>' +
+    '    </div>' +
+    '    <label class="field" id="partyRateField" hidden><span class="field-label">New large-party %</span>' +
+    '      <input class="input" type="number" id="partyPercentEdit" step="0.01" min="0" inputmode="decimal">' +
+    '      <span class="card-note">Applies to this shift and future shifts. You will confirm the change separately.</span></label>' +
     '    <div class="modal-actions">' +
-    '      <button class="btn btn-secondary" id="resetPercentsBtn" type="button">Reset to defaults</button>' +
+    '      <button class="btn btn-secondary" id="resetPercentsBtn" type="button">Reset BoH/FoH</button>' +
     '      <button class="btn btn-primary" id="savePercentsBtn" type="button">Save</button>' +
     '    </div>' +
     '  </div>' +
@@ -385,10 +439,10 @@ function getTipCalcHTML() {
       ['Start / End', 'When your shift began and ended. Overnight shifts work.'],
       ['Owed tips', 'Total tips owed, near the top of your cash-out.'],
       ['Net sales', 'Total net sales, further down your cash-out.'],
-      ['+ Large party', 'Usually left empty. Headcount × $/head × 1% is taken off your tip contribution.'],
+      ['+ Large party', 'Usually left empty. Headcount × $/head × the large-party rate shown on your sheet (default 1%).'],
       ['+ Cash tips', 'Usually left empty. Cash tips aren\'t in Toast\'s owed number, so enter them here; they\'re added to your tip contribution like card tips.'],
-      ['Edit %', 'Change the BoH and FoH percentages (asks you to confirm).'],
-      ['For your sheet', 'Everything you write on the spreadsheet, in its left-to-right order.'],
+      ['Edit %', 'Change BoH and FoH. To change the large-party percentage, tap Change rate, then Save and confirm.'],
+      ['Tip sheet', 'The rows follow the column order on the tip sheet.'],
       ['Hours', 'Time from Start to End, rounded DOWN to the quarter hour.'],
       ['Saved numbers', 'What you type is kept if you leave this screen. If it\'s more than 2 hours old you\'ll see a warning with a Clear button; 🗑️ Clear all wipes it any time.']
     ], 'Tip contribution = Owed tips − BoH − FoH − Large party + Cash tips<br>Hours = End − Start, rounded down to 0.25');
@@ -417,6 +471,9 @@ function initTipCalc() {
   let largeParties = [];
   let bohPercent = DEFAULT_BOH;
   let fohPercent = DEFAULT_FOH;
+  let partyPercent = 1;
+  const partyPercentEdit = $('partyPercentEdit');
+  const partyRateField = $('partyRateField');
   let currentTipValue = 0;
   let currentHours = 0;
 
@@ -436,16 +493,28 @@ function initTipCalc() {
   }
 
   // ---------- Large parties ----------
-  function partyDeduction(p) {
-    return p.headcount && p.costPerHead ? p.headcount * p.costPerHead * 0.01 : 0;
+  // Calculate each displayed deduction in cents, then use exactly those
+  // cents for the contribution. Rates are entered in hundredths of a percent.
+  function deductionCents(baseCents, percent) {
+    return Math.round(baseCents * Math.round(percent * 100) / 10000);
   }
 
-  function partyTotal() {
-    return largeParties.reduce(function(sum, p) { return sum + partyDeduction(p); }, 0);
+  function validParty(p) {
+    return Number.isSafeInteger(p.headcount) && p.headcount >= 0 &&
+      Number.isFinite(p.costPerHead) && readAmount(String(p.costPerHead)) !== null;
+  }
+
+  function partyDeductionCents(p) {
+    return deductionCents(p.headcount * Math.round(p.costPerHead * 100), partyPercent);
+  }
+
+  function partyTotalCents() {
+    return largeParties.reduce(function(sum, p) { return sum + partyDeductionCents(p); }, 0);
   }
 
   function partyCalcText(p) {
-    return (p.headcount || 0) + ' × $' + (p.costPerHead || DEFAULT_COST_PER_HEAD) + ' × 1% = ' + fmtMoney(partyDeduction(p));
+    if (!validParty(p)) return 'Enter a whole headcount and a non-negative price with up to two decimals.';
+    return p.headcount + ' × ' + fmtMoney(p.costPerHead) + ' × ' + partyPercent + '% = ' + fmtMoney(partyDeductionCents(p) / 100);
   }
 
   // Updates the formula lines and the chip WITHOUT touching the input boxes
@@ -455,12 +524,17 @@ function initTipCalc() {
       const p = largeParties[parseInt(line.getAttribute('data-index'), 10)];
       if (p) line.textContent = partyCalcText(p);
     });
-    const total = partyTotal();
+    if (!largeParties.every(validParty)) {
+      partyChip.textContent = 'Check large party · edit';
+      partyChip.classList.add('has-value');
+      return;
+    }
+    const total = partyTotalCents() / 100;
     const count = largeParties.filter(function(p) { return p.headcount > 0; }).length;
-    partyChip.textContent = total > 0
+    partyChip.textContent = count > 0
       ? 'Large party: ' + fmtMoney(total) + (count > 1 ? ' (' + count + ')' : '') + ' · edit'
       : '+ Large party';
-    partyChip.classList.toggle('has-value', total > 0);
+    partyChip.classList.toggle('has-value', count > 0);
   }
 
   // Full rebuild: only when parties are added or removed.
@@ -471,7 +545,7 @@ function initTipCalc() {
         '  <label class="field"><span class="field-label">Headcount</span>' +
         '    <input class="input party-headcount" type="number" min="0" inputmode="numeric" placeholder="0" data-index="' + i + '" value="' + (p.headcount || '') + '"></label>' +
         '  <label class="field"><span class="field-label">$ / head</span>' +
-        '    <input class="input party-cost" type="number" step="0.01" min="0" inputmode="decimal" placeholder="' + DEFAULT_COST_PER_HEAD + '" data-index="' + i + '" value="' + (p.costPerHead || DEFAULT_COST_PER_HEAD) + '"></label>' +
+        '    <input class="input party-cost" type="number" step="0.01" min="0" inputmode="decimal" placeholder="' + DEFAULT_COST_PER_HEAD + '" data-index="' + i + '" value="' + (p.costPerHead ?? '') + '"></label>' +
         '  <button class="btn btn-danger-outline party-remove" type="button" data-index="' + i + '" aria-label="Remove party">✕</button>' +
         '</div>' +
         '<div class="party-calc" data-index="' + i + '">' + partyCalcText(p) + '</div>';
@@ -479,18 +553,22 @@ function initTipCalc() {
 
     partyContainer.querySelectorAll('.party-headcount').forEach(function(input) {
       input.addEventListener('input', function() {
-        largeParties[parseInt(this.getAttribute('data-index'), 10)].headcount = parseFloat(this.value) || 0;
+        const count = this.validity.badInput ? NaN : Number(this.value);
+        largeParties[Number(this.dataset.index)].headcount = count;
+        this.classList.toggle('error', !Number.isSafeInteger(count) || count < 0);
         onChange();
       });
     });
     partyContainer.querySelectorAll('.party-cost').forEach(function(input) {
       input.addEventListener('input', function() {
         // Blank means the default price — but the box is left alone while you type.
-        largeParties[parseInt(this.getAttribute('data-index'), 10)].costPerHead = parseFloat(this.value) || DEFAULT_COST_PER_HEAD;
+        const cost = this.validity.badInput ? NaN : (this.value === '' ? DEFAULT_COST_PER_HEAD : Number(this.value));
+        largeParties[Number(this.dataset.index)].costPerHead = cost;
+        this.classList.toggle('error', readAmount(String(cost)) === null);
         onChange();
       });
       input.addEventListener('change', function() {
-        if (this.value === '') this.value = DEFAULT_COST_PER_HEAD;
+        if (this.value === '' && !this.validity.badInput) this.value = DEFAULT_COST_PER_HEAD;
       });
     });
     partyContainer.querySelectorAll('.party-remove').forEach(function(btn) {
@@ -542,6 +620,9 @@ function initTipCalc() {
   function showPercents() {
     $('bohPercentDisplay').textContent = bohPercent + '%';
     $('fohPercentDisplay').textContent = fohPercent + '%';
+    $('partyPercentDisplay').textContent = partyPercent + '%';
+    $('partyRateLabel').textContent = 'Large party · ' + partyPercent + '%';
+    updatePartyTotals();
   }
 
   function loadPercents() {
@@ -549,6 +630,7 @@ function initTipCalc() {
     if (preset && Number.isFinite(preset.boh) && Number.isFinite(preset.foh)) {
       bohPercent = preset.boh;
       fohPercent = preset.foh;
+      if (Number.isFinite(preset.party) && preset.party >= 0) partyPercent = preset.party;
     } else {
       bohPercent = DEFAULT_BOH;
       fohPercent = DEFAULT_FOH;
@@ -556,40 +638,58 @@ function initTipCalc() {
     showPercents();
   }
 
+  function editPartyRate(editing) {
+    partyRateField.hidden = !editing;
+    partyPercentEdit.value = partyPercent;
+    $('changePartyRate').textContent = editing ? 'Cancel change' : 'Change rate';
+    $('changePartyRate').setAttribute('aria-expanded', String(editing));
+    if (editing) partyPercentEdit.focus();
+  }
+
+  $('changePartyRate').addEventListener('click', function() {
+    editPartyRate(partyRateField.hidden);
+  });
+
   $('openPercentModalBtn').addEventListener('click', function() {
     bohPercentEdit.value = bohPercent;
     fohPercentEdit.value = fohPercent;
+    editPartyRate(false);
     openModal(percentModal);
   });
 
-  $('savePercentsBtn').addEventListener('click', function() {
-    const newBoh = parseFloat(bohPercentEdit.value);
-    const newFoh = parseFloat(fohPercentEdit.value);
-    if (isNaN(newBoh) || isNaN(newFoh) || newBoh < 0 || newFoh < 0) {
-      alert('Enter valid percentages (0 or greater).');
-      return;
-    }
-    if (!confirm('Save Back of House to ' + newBoh + '% and Support to ' + newFoh + '%?')) return;
-    bohPercent = newBoh;
-    fohPercent = newFoh;
-    writeJSON(KEYS.percents, { boh: bohPercent, foh: fohPercent });
+  function savePercents(boh, foh, party) {
+    if (!saveJSON(KEYS.percents, { boh, foh, party })) return false;
+    bohPercent = boh;
+    fohPercent = foh;
+    partyPercent = party;
     showPercents();
     update();
-    closeModal(percentModal);
+    return true;
+  }
+
+  $('savePercentsBtn').addEventListener('click', function() {
+    const newBoh = readAmount(bohPercentEdit.value);
+    const newFoh = readAmount(fohPercentEdit.value);
+    const newParty = partyRateField.hidden ? partyPercent : readAmount(partyPercentEdit.value);
+    if ([newBoh, newFoh, newParty].includes(null)) {
+      alert('Enter percentages of 0 or greater with up to two decimal places.');
+      return;
+    }
+    if (!confirm('Save Back of House at ' + newBoh + '% and Support at ' + newFoh + '%?')) return;
+    if (newParty !== partyPercent && !confirm('Change the large-party rate from ' + partyPercent + '% to ' + newParty + '% for this and future shifts?')) return;
+    if (savePercents(newBoh, newFoh, newParty)) closeModal(percentModal);
   });
 
   $('resetPercentsBtn').addEventListener('click', function() {
-    if (!confirm('Reset Back of House to ' + DEFAULT_BOH + '% and Support to ' + DEFAULT_FOH + '%?')) return;
-    bohPercent = DEFAULT_BOH;
-    fohPercent = DEFAULT_FOH;
-    bohPercentEdit.value = bohPercent;
-    fohPercentEdit.value = fohPercent;
-    writeJSON(KEYS.percents, { boh: bohPercent, foh: fohPercent });
-    showPercents();
-    update();
+    if (!confirm('Reset Back of House to ' + DEFAULT_BOH + '% and Support to ' + DEFAULT_FOH + '%? The large-party rate will stay at ' + partyPercent + '%.')) return;
+    if (savePercents(DEFAULT_BOH, DEFAULT_FOH, partyPercent)) {
+      bohPercentEdit.value = bohPercent;
+      fohPercentEdit.value = fohPercent;
+      editPartyRate(false);
+    }
   });
 
-  // ---------- Results ("For your sheet") ----------
+  // ---------- Results ("Tip sheet") ----------
   function setValue(id, text) {
     const node = $(id);
     node.textContent = text || '–';
@@ -597,7 +697,7 @@ function initTipCalc() {
   }
 
   function isValidMoney(input) {
-    const ok = !(input.value && (isNaN(parseFloat(input.value)) || parseFloat(input.value) < 0));
+    const ok = !input.validity.badInput && (!input.value || readAmount(input.value) !== null);
     input.classList.toggle('error', !ok);
     return ok;
   }
@@ -614,18 +714,15 @@ function initTipCalc() {
       ? fmtMinutes(h.worked) + ' worked'
       : '';
 
+    // Keep blank rows thin and aligned with the sheet. An entered zero is still a value.
+    const hasParty = largeParties.some(p => p.headcount > 0);
+    const hasCash = cash.value !== '';
+    $('partyRow').classList.toggle('compact', !hasParty);
+    $('cashRow').classList.toggle('compact', !hasCash);
+
     // Money
     const moneyOk = [isValidMoney(owed), isValidMoney(sales), isValidMoney(cash)].every(Boolean);
-    const hasMoney = owed.value !== '' || sales.value !== '' || cash.value !== '' || partyTotal() > 0;
-    const o = parseFloat(owed.value) || 0;
-    const s = parseFloat(sales.value) || 0;
-    const c = parseFloat(cash.value) || 0;
-    const boh = s * bohPercent / 100;
-    const foh = s * fohPercent / 100;
-    const party = partyTotal();
-    const tips = o - (boh + foh) - party + c;
-
-    if (!moneyOk) {
+    if (!moneyOk || !largeParties.every(validParty)) {
       // Don't show or send numbers built from an invalid entry.
       currentTipValue = 0;
       ['outSales', 'boh', 'foh', 'outParty', 'outCash', 'tips'].forEach(function(id) { setValue(id, ''); });
@@ -634,11 +731,19 @@ function initTipCalc() {
       return;
     }
 
-    setValue('outSales', sales.value !== '' ? fmtMoney(s) : '');
-    setValue('boh', sales.value !== '' ? fmtMoney(boh) : '');
-    setValue('foh', sales.value !== '' ? fmtMoney(foh) : '');
-    setValue('outParty', party > 0 ? fmtMoney(party) : '');
-    setValue('outCash', c > 0 ? fmtMoney(c) : '');
+    const salesCents = Math.round(Number(sales.value) * 100);
+    const cashCents = Math.round(Number(cash.value) * 100);
+    const bohCents = deductionCents(salesCents, bohPercent);
+    const fohCents = deductionCents(salesCents, fohPercent);
+    const partyCents = partyTotalCents();
+    const tips = (Math.round(Number(owed.value) * 100) - bohCents - fohCents - partyCents + cashCents) / 100;
+    const hasMoney = owed.value !== '' || sales.value !== '' || hasCash || hasParty;
+
+    setValue('outSales', sales.value !== '' ? fmtMoney(salesCents / 100) : '');
+    setValue('boh', sales.value !== '' ? fmtMoney(bohCents / 100) : '');
+    setValue('foh', sales.value !== '' ? fmtMoney(fohCents / 100) : '');
+    setValue('outParty', hasParty ? fmtMoney(partyCents / 100) : '');
+    setValue('outCash', hasCash ? fmtMoney(cashCents / 100) : '');
     setValue('tips', hasMoney ? fmtMoney(tips) : '');
 
     currentTipValue = hasMoney ? tips : 0;
@@ -650,17 +755,18 @@ function initTipCalc() {
   // ---------- Saved draft ----------
   // What you type is kept, so leaving the tool or a page reload doesn't wipe
   // it mid-shift. Anything older than 2 hours gets the "Old numbers" banner.
+  let unconfirmedDraftTime = null;
   function saveDraft() {
-    const parties = largeParties.filter(function(p) { return p.headcount > 0; });
+    // Keep invalid rows visible for correction, even after a reload.
+    const parties = largeParties.filter(p => p.headcount !== 0 || !validParty(p));
     const anything = startInput.value || endInput.value || owed.value || sales.value || cash.value || parties.length;
     if (!anything) {
-      removeKey(KEYS.tipDraft);
-      return;
+      return saveJSON(KEYS.tipDraft, null);
     }
-    writeJSON(KEYS.tipDraft, {
+    return saveJSON(KEYS.tipDraft, {
       start: startInput.value, end: endInput.value,
       owed: owed.value, sales: sales.value, cash: cash.value, parties: parties,
-      savedAt: Date.now()
+      savedAt: unconfirmedDraftTime ?? Date.now()
     });
     // The banner stays up while you type: editing one field shouldn't hide
     // the warning that the OTHER fields are old. Only Keep / Clear dismiss it.
@@ -675,10 +781,14 @@ function initTipCalc() {
     sales.value = d.sales || '';
     cash.value = d.cash || '';
     showCashField(!!cash.value);
-    largeParties = Array.isArray(d.parties) ? d.parties.map(function(p) {
-      return { headcount: Number(p.headcount) || 0, costPerHead: Number(p.costPerHead) || DEFAULT_COST_PER_HEAD };
+    largeParties = Array.isArray(d.parties) ? d.parties.filter(Boolean).map(function(p) {
+      return {
+        headcount: p.headcount === null ? null : Number(p.headcount ?? 0),
+        costPerHead: p.costPerHead === null ? null : Number(p.costPerHead ?? DEFAULT_COST_PER_HEAD)
+      };
     }) : [];
     if (d.savedAt && Date.now() - d.savedAt > OLD_DATA_MS) {
+      unconfirmedDraftTime = d.savedAt;
       $('tipDraftAge').textContent = describeAge(d.savedAt);
       draftAlert.classList.add('show');
     }
@@ -687,11 +797,12 @@ function initTipCalc() {
   // Clears every typed number (and the saved copy). Percentages are a
   // separate setting and stay as they are.
   function clearAll() {
+    if (!saveJSON(KEYS.tipDraft, null)) return;
+    unconfirmedDraftTime = null;
     [startInput, endInput, owed, sales, cash].forEach(function(i) { i.value = ''; i.classList.remove('error'); });
     showCashField(false);
     largeParties = [];
     renderParties();
-    removeKey(KEYS.tipDraft);
     draftAlert.classList.remove('show');
     update();
   }
@@ -710,7 +821,12 @@ function initTipCalc() {
   $('clearBtn').addEventListener('click', clearAll);
   $('tipDraftClearBtn').addEventListener('click', clearAll);
   $('tipDraftKeepBtn').addEventListener('click', function() {
-    saveDraft(); // "these are current" — re-save as of now
+    const previousTime = unconfirmedDraftTime;
+    unconfirmedDraftTime = null;
+    if (!saveDraft()) {
+      unconfirmedDraftTime = previousTime;
+      return;
+    }
     draftAlert.classList.remove('show');
   });
 
@@ -724,8 +840,7 @@ function initTipCalc() {
         setTimeout(function() { sendBtn.textContent = '→ Send to End of Day'; }, 2000);
         return;
       }
-      if (currentHours > 0) appendToEndOfDay('hours', currentHours);
-      if (currentTipValue > 0) appendToEndOfDay('tips', round2(currentTipValue));
+      if (!appendToEndOfDay(currentHours, currentTipValue)) return;
       sendBtn.disabled = true;
       sendBtn.classList.add('done');
       sendBtn.textContent = '✓ Sent to End of Day';
@@ -852,6 +967,7 @@ function initEndOfDay() {
   let hoursEntries = [];
   let tipsEntries = [];
   let lastDeleted = null;
+  let sessionStartTime;
 
   function normalize(list) {
     if (!Array.isArray(list)) return [];
@@ -862,6 +978,7 @@ function initEndOfDay() {
 
   function load() {
     const data = readJSON(POOLS[poolId].key);
+    sessionStartTime = data && data.sessionStartTime;
     hoursEntries = data ? normalize(data.hoursEntries) : [];
     tipsEntries = data ? normalize(data.tipsEntries) : [];
   }
@@ -869,18 +986,28 @@ function initEndOfDay() {
   function save() {
     const key = POOLS[poolId].key;
     if (hoursEntries.length === 0 && tipsEntries.length === 0) {
-      removeKey(key);
-      return;
+      sessionStartTime = null;
+      return saveJSON(key, null);
     }
-    const existing = readJSON(key);
-    writeJSON(key, {
-      // Kept from the first entry, so the hub's "old data" check knows its age.
-      sessionStartTime: (existing && existing.sessionStartTime) || Date.now(),
+    if (!sessionStartTime) sessionStartTime = Date.now();
+    return saveJSON(key, {
+      sessionStartTime,
       totalHours: sumEntries(hoursEntries),
       totalTips: sumEntries(tipsEntries),
       hoursEntries: hoursEntries,
       tipsEntries: tipsEntries
     });
+  }
+
+  // Never show a stale edit as accepted. Keep the Add box intact for retry.
+  function saveAndRender() {
+    const saved = save();
+    if (!saved) {
+      lastDeleted = null;
+      load();
+    }
+    render();
+    return saved;
   }
 
   function entryRow(i, mainHTML, shareText, kind) {
@@ -904,6 +1031,7 @@ function initEndOfDay() {
     const totalHours = sumEntries(hoursEntries);
     const pool = sumEntries(tipsEntries);
     const rate = totalHours > 0 ? pool / totalHours : 0;
+    const canSplit = totalHours > 0 && pool > 0;
     const shares = splitPoolByHours(pool, hoursEntries.map(entryValue));
 
     $('totalHours').textContent = totalHours.toFixed(2);
@@ -933,13 +1061,13 @@ function initEndOfDay() {
     $('sharesList').innerHTML = hoursEntries.length
       ? hoursEntries.map(function(e, i) {
           return '<div class="row"><span class="row-label">#' + (i + 1) + ' · ' + entryValue(e).toFixed(2) + ' h</span>' +
-            '<span class="row-value' + (pool > 0 ? '' : ' empty') + '">' + (pool > 0 ? fmtMoney(shares[i]) : '—') + '</span></div>';
+            '<span class="row-value' + (canSplit ? '' : ' empty') + '">' + (canSplit ? fmtMoney(shares[i]) : '—') + '</span></div>';
         }).join('')
       : '<div class="empty-state">Add hours to see each share</div>';
 
-    $('shareNote').textContent = (hoursEntries.length && pool > 0)
+    $('shareNote').textContent = canSplit
       ? fmtMoney(rate) + ' per hour. Shares add up to ' + fmtMoney(pool) + ' exactly.'
-      : (hoursEntries.length ? 'Add tip contributions to see each share.' : '');
+      : (hoursEntries.length ? (totalHours > 0 ? 'Add tip contributions to see each share.' : 'Add hours to see each share.') : '');
 
     $('undoBtn').style.display = lastDeleted ? '' : 'none';
   }
@@ -957,18 +1085,17 @@ function initEndOfDay() {
 
   function addEntry(inputId, statusId, list, allowZero) {
     const input = $(inputId);
-    const value = parseFloat(input.value);
-    if (input.value === '' || isNaN(value) || value < 0 || (!allowZero && value === 0)) {
+    const value = readAmount(input.value);
+    if (value === null || (!allowZero && round2(value) <= 0)) {
       input.classList.add('error');
       input.focus();
       return;
     }
     input.classList.remove('error');
     list.push({ value: round2(value), auto: false });
-    input.value = '';
     lastDeleted = null;
-    save();
-    render();
+    if (!saveAndRender()) return;
+    input.value = '';
     flash($(statusId));
     input.focus();   // stay in the same box for the next number
   }
@@ -1010,13 +1137,14 @@ function initEndOfDay() {
       const label = kind === 'hours' ? 'Edit hours' : 'Edit tip contribution';
       const answer = prompt(label + ' (entry ' + (index + 1) + '):', current);
       if (answer === null) return;
-      const value = parseFloat(answer);
-      const valid = !isNaN(value) && (kind === 'hours' ? value > 0 : value >= 0);
-      if (!valid) return;
+      const value = readAmount(answer);
+      if (value === null || (kind === 'hours' && round2(value) <= 0)) {
+        alert('Enter ' + (kind === 'hours' ? 'positive hours' : 'a non-negative amount') + ' using a decimal point and up to two decimals, without commas.');
+        return;
+      }
       list[index] = { value: round2(value), auto: false };
     }
-    save();
-    render();
+    saveAndRender();
   }
   $('hoursList').addEventListener('click', onListClick);
   $('tipsList').addEventListener('click', onListClick);
@@ -1026,8 +1154,7 @@ function initEndOfDay() {
     const list = lastDeleted.kind === 'hours' ? hoursEntries : tipsEntries;
     list.splice(lastDeleted.index, 0, lastDeleted.entry);
     lastDeleted = null;
-    save();
-    render();
+    saveAndRender();
   });
 
   $('resetBtn').addEventListener('click', function() {
@@ -1035,8 +1162,7 @@ function initEndOfDay() {
     hoursEntries = [];
     tipsEntries = [];
     lastDeleted = null;
-    removeKey(POOLS[poolId].key);
-    render();
+    saveAndRender();
   });
 
   // ---------- Servers / Support switch ----------

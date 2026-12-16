@@ -1,6 +1,6 @@
 // Bump VERSION on every deploy that changes app files. Both caches follow it,
 // so nothing from an older version can linger.
-const VERSION = 'v21';
+const VERSION = 'v27';
 const CACHE_NAME = 'calculator-hub-' + VERSION;
 const RUNTIME_CACHE = 'calculator-hub-runtime-' + VERSION;
 
@@ -29,13 +29,14 @@ self.addEventListener('install', (event) => {
   );
 });
 
-// Activate: delete every cache from older versions, take over open pages.
+// Activate: delete only older EoS caches, take over open pages.
 self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys()
       .then((names) => Promise.all(
         names
-          .filter((name) => name !== CACHE_NAME && name !== RUNTIME_CACHE)
+          .filter((name) => /^calculator-hub-(runtime-)?v\d+$/.test(name)
+            && name !== CACHE_NAME && name !== RUNTIME_CACHE)
           .map((name) => caches.delete(name))
       ))
       .then(() => self.clients.claim())
