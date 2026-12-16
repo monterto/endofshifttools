@@ -630,13 +630,91 @@ small {
   font-weight: 500;
 }
 
+/* Keep the sheet order, with the three amounts to copy easy to scan. */
+.row-tipout,
 .row-total {
   background: var(--accent-soft);
+  box-shadow: inset 3px 0 var(--accent);
+  min-height: 50px;
+}
+
+.row-time .row-label,
+.row-tipout .row-label,
+.row-optional .row-label {
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: baseline;
+  column-gap: 0.5rem;
+}
+
+.row-tipout .row-label,
+.row-total .row-label {
+  font-size: 1rem;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.row-time small,
+.row-tipout small,
+.row-optional small {
+  color: var(--muted);
+  font-weight: 400;
+  margin-top: 0;
+}
+
+.row-tipout .row-value {
+  font-size: 1.3rem;
+  font-weight: 800;
+}
+
+.row-time {
+  min-height: 30px;
+  padding-block: 0.25rem;
+}
+
+.row-time .row-label,
+.row-time .row-value {
+  color: var(--muted);
+  font-size: 0.8rem;
+  font-weight: 400;
+}
+
+.row-optional {
+  box-shadow: inset 3px 0 var(--accent);
+  min-height: 35px;
+  padding-block: 0.3rem;
+}
+
+.row-optional .row-label {
+  font-size: 0.875rem;
+}
+
+.row-optional .row-value {
+  color: var(--muted);
+  font-size: 0.94rem;
+  font-weight: 600;
+}
+
+.row-optional.compact {
+  min-height: 18px;
+  padding-block: 0;
+  line-height: 1.15;
+}
+
+.row-optional.compact .row-label,
+.row-optional.compact small,
+.row-optional.compact .row-value {
+  font-size: 0.72rem;
+  font-weight: 400;
+}
+
+.row-sales .row-label {
+  color: var(--text);
+  font-weight: 600;
 }
 
 .row-total .row-label {
   color: var(--accent);
-  font-weight: 700;
 }
 
 .row-total .row-value {
@@ -651,6 +729,7 @@ small {
 
 .row-total.negative {
   background: var(--danger-soft);
+  box-shadow: inset 3px 0 var(--danger);
 }
 
 /* ============================================
